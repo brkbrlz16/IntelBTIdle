@@ -351,7 +351,7 @@
 				MODULE_NAME = com.brkbrlz16.IntelBTIdle;
 				MODULE_START = "$(PRODUCT_NAME)_kern_start";
 				MODULE_STOP = "$(PRODUCT_NAME)_kern_stop";
-				MODULE_VERSION = 1.9.0;
+				MODULE_VERSION = 1.9.2;
 				OTHER_CFLAGS = (
 					"-mmmx",
 					"-msse",
@@ -402,7 +402,7 @@
 				MODULE_NAME = com.brkbrlz16.IntelBTIdle;
 				MODULE_START = "$(PRODUCT_NAME)_kern_start";
 				MODULE_STOP = "$(PRODUCT_NAME)_kern_stop";
-				MODULE_VERSION = 1.9.0;
+				MODULE_VERSION = 1.9.2;
 				OTHER_CFLAGS = (
 					"-mmmx",
 					"-msse",

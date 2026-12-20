@@ -69,6 +69,27 @@ ioreg -rc AppleUSBXHCIPCI -w0 -d1 | grep -oE '^\+-o XHC[0-9]|"kPowerStateSuspend
 ```
 Find the port the Bluetooth controller is on (`ioreg -rn "Bluetooth USB Host Controller" -w0 -d1` shows its location). Its `kPowerStateSuspended` time, and its USB controller's, should grow by nearly the full minute. Empty ports always count up, so they don't prove anything.
 
+## Building with `scripts/build.sh`
+
+Optional. Run this **on the Hackintosh itself**. It finds your USB camera(s), builds the kext and writes the camera IDs into it, so you don't edit the Info.plist by hand (see [Your camera](#your-camera) for what it replaces). It treats every USB device with a video interface as a camera, a capture card included; use `--camera VID:PID` to pick exactly which ones.
+
+```bash
+git clone https://github.com/brkbrlz16/IntelBTIdle
+cd IntelBTIdle
+scripts/build.sh
+```
+
+You need Xcode (or the command line tools) and network access on the first run: it downloads MacKernelSDK and Lilu, the same steps as the CI workflow. The result is `build/Release/IntelBTIdle.kext` and the matching `IntelBTIdle-<version>-<config>.zip` next to it (both carry your camera IDs). Copy the kext to `EFI/OC/Kexts/` as usual.
+
+| Option | Effect |
+|---|---|
+| *(none)* | Detect cameras (USB devices with a Video-class interface), build Release |
+| `--camera VID:PID` | Use these IDs instead of detecting, in hex, e.g. `--camera 1bcf:28c4`. Repeat for more cameras |
+| `--no-detect` | Keep the camera entry from the Info.plist as shipped |
+| `--debug` | Debug build instead of Release |
+
+If no camera is found it says so and keeps the default entry. Only the built kext is changed (and re-signed ad hoc); the source Info.plist is left alone, so nothing needs redoing after you update the repo. Afterwards, check `CamDevicesMarked` as described below.
+
 ## Your camera
 
 IntelBTIdle's Info.plist has one camera entry, `IntelBTIdleCamera-1`, set by default to the Huawei MateBook 16's HD Camera (`3277:0003`). **MateBook 16 owners don't need to change anything.** On any other machine that entry matches nothing and does nothing, until you put your own camera's IDs in:
@@ -77,6 +98,17 @@ IntelBTIdle's Info.plist has one camera entry, `IntelBTIdleCamera-1`, set by def
 2. **Open `IntelBTIdle.kext/Contents/Info.plist`** in ProperTree or another plist editor. Under `IOKitPersonalities` → `IntelBTIdleCamera-1`, change `idVendor` and `idProduct` to your camera's IDs **in decimal** (`0x3277` = 12919, `0x0003` = 3). Leave the other keys as they are.
 3. **Reboot.** `CamDevicesMarked` in the diagnostics should be 1 or more, and the camera's port should start gaining suspended time while no app uses it.
 4. **Test video** (Photo Booth, FaceTime) a few times, including after sleep. Not every camera handles suspend well; if yours misbehaves, put the old values back or use `-ibtidlenocam`.
+
+### Optional: rename the camera
+
+Each camera entry also has two keys for its name, **off by default**:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `RenameCamera` | `false` | set to `true` to rename the camera |
+| `ProductName` | `FaceTime HD Camera` | the new name; change it to anything you like |
+
+With `RenameCamera` on, IntelBTIdle sets the camera's registry name and its `USB Product Name` / `kUSBProductString` properties at boot. That's what System Information → USB and `ioreg` show. Vendor and product IDs aren't touched, so the camera's driver still recognises it. Apps that ask the camera itself for its name (the camera list in FaceTime, Photo Booth or System Information → Camera) may still show the original name; that comes from the camera's firmware and can't be changed from the Mac. The rename works even with `-ibtidlenocam`; `CamRenamed` in the diagnostics shows whether it happened. Set it back to `false` to undo it on the next boot.
 
 More than one camera? Duplicate the entry (`IntelBTIdleCamera-2`, …) with the other IDs. Remember to redo your edit after updating the kext.
 
@@ -105,21 +137,22 @@ ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
 | `Version`, `IdleTimeoutMs` | version and timeout in use |
 | `HookRouted`, `OpenHookRouted`, `CloseHookRouted` (+ `…RouteError`) | whether each of the three routes is in place (`RouteError` 0 = fine). Without `open`, the interface holder doesn't run. Without `close`, it checks every 5 s instead. |
 | `PolicyApplied`, `LastResult` | Bluetooth idle policies set, and the last change |
-| `InterfaceFoundZero`, `PipeFoundZero` | policies found reset to 0 (a few after each Bluetooth start or wake are normal) |
+| `InterfaceFoundZero`, `PipeFoundZero` | policies found reset to 0 (a few after each Bluetooth start or wake are normal). With Bluetooth off, the holder puts a reset interface policy back at its next check. |
 | `BTInterface0`, `BTInterface1` | who has each Bluetooth interface open, and its current idle policy |
 | `BTInterfacesOpened`, `BTInterfaceYielded`, `BTInterfaceLast` | interfaces the holder opened, handed back, and its last event |
 | `BTInterfaceProbes` | Bluetooth interfaces offered to the holder; 0 means it never matched |
 | `BTInterfaceOtherOpens`, `BTInterfaceOtherCloses` | opens/closes of Bluetooth interfaces by other clients |
-| `CamDevicesMarked`, `CamInterfacePolicySet`, `CamPipePolicySet`, `CamLastResult` | cameras recognised from Info.plist, policies set, last change |
+| `CamDevicesMarked`, `CamInterfacePolicySet`, `CamPipePolicySet`, `CamRenamed`, `CamLastResult` | cameras recognised from Info.plist, policies set, cameras renamed, last change |
 
 ## Background
 
-Started as a standalone copy of IntelBTPatcher PR #3's idle policy, for setups that can't use IntelBTPatcher because they need BTLEAdvFixup. Measurements then showed that macOS also ignores the policy whenever `bluetoothd` closes the interfaces (Bluetooth off), hence the interface holder (1.7.0) and the open/close routes (1.7.0/1.8.0). Earlier versions also took IntelBluetoothFirmware out of the power tree and filtered `bluetoothd`'s idle assertions. Testing showed neither was needed, so both are gone. Since 1.9.0, camera support is driven by Info.plist instead of a hard-coded ID.
+Started as a standalone copy of IntelBTPatcher PR #3's idle policy, for setups that can't use IntelBTPatcher because they need BTLEAdvFixup. Measurements then showed that macOS also ignores the policy whenever `bluetoothd` closes the interfaces (Bluetooth off), hence the interface holder (1.7.0) and the open/close routes (1.7.0/1.8.0). Earlier versions also took IntelBluetoothFirmware out of the power tree and filtered `bluetoothd`'s idle assertions. Testing showed neither was needed, so both are gone. Since 1.9.0, camera support is driven by Info.plist instead of a hard-coded ID. 1.9.1 fixes a possible deadlock when another client seizes a held interface, makes the diagnostics thread-safe, restores the holder's idle policy after it is reset (for example on wake), and gives the holder its own match category so it never competes with other interface drivers (contributed by amane1234). 1.9.2 adds the optional camera rename.
 
 ## Credits and license
 
 - Idle-policy logic: rodgod-rr, [lshbluesky/IntelBluetoothFirmware PR #3](https://github.com/lshbluesky/IntelBluetoothFirmware/pull/3)
 - IntelBTPatcher / IntelBluetoothFirmware: zxystd, OpenIntelWireless, lshbluesky
+- 1.9.1 robustness fixes and `scripts/build.sh`: [amane1234](https://github.com/amane1234/IntelBTIdle)
 - Project and CI template: acidanthera (Lilu, MacKernelSDK)
 - Written with Claude (Anthropic)
 

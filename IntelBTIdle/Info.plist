@@ -45,6 +45,10 @@
 			<string>IntelBTIdleCamera</string>
 			<key>IOProviderClass</key>
 			<string>IOUSBHostDevice</string>
+			<key>ProductName</key>
+			<string>FaceTime HD Camera</string>
+			<key>RenameCamera</key>
+			<false/>
 			<key>idProduct</key>
 			<integer>3</integer>
 			<key>idVendor</key>
@@ -55,6 +59,8 @@
 			<key>CFBundleIdentifier</key>
 			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 			<key>IOClass</key>
+			<string>IntelBTIdleBTInterface</string>
+			<key>IOMatchCategory</key>
 			<string>IntelBTIdleBTInterface</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>

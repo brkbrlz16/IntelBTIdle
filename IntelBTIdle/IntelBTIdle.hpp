@@ -77,6 +77,7 @@ private:
     void yieldTo(IOService *client);
     void schedule(uint32_t seconds);
     void closeInterface();
+    void shutDown();
     void publishState(const char *state);
 
     IOUSBHostInterface *interface {nullptr};
