@@ -32,6 +32,8 @@ jobs:
   build:
     name: Build
     runs-on: macos-26-intel
+    permissions:
+      contents: write # to attach the zips to a release
     env:
       JOB_TYPE: BUILD
     steps:
