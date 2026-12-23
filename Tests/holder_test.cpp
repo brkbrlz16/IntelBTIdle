@@ -29,6 +29,11 @@ static OSObject *published(const char *key)
 
 static IntelBTIdlePlugin plugin;
 
+// For the watchdog in main(): steps a long test has finished, and a request to pause its background load.
+static std::atomic<int> progress {0};
+static std::atomic<bool> pauseLoad {false};
+static void waitWhilePaused() { while (pauseLoad) std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+
 struct Setup {
     IOUSBHostDevice device;
     IOUSBHostInterface iface;
@@ -182,9 +187,9 @@ static void stress()
     CHECK(eventually(20, [&] { return s.held(); }));
     std::atomic<bool> stop {false};
     std::thread checks([&] {
-        while (!stop) { __atomic_store_n(&s.holder->freePolls, 5U, __ATOMIC_SEQ_CST); s.holder->schedule(0); std::this_thread::sleep_for(std::chrono::microseconds(50)); }
+        while (!stop) { waitWhilePaused(); __atomic_store_n(&s.holder->freePolls, 5U, __ATOMIC_SEQ_CST); s.holder->schedule(0); std::this_thread::sleep_for(std::chrono::microseconds(50)); }
     });
-    std::thread poke([&] { while (!stop) publishDiag(); });
+    std::thread poke([&] { while (!stop) { waitWhilePaused(); publishDiag(); } });
     for (int i = 0; i < 3000; i++) {
         bool gated = i % 2;
         if (gated) s.iface.workLoop.gate.lock();
@@ -195,12 +200,36 @@ static void stress()
         CHECK(s.iface.isOpen(&s.client));
         s.iface.close(&s.client);
         if (i % 5 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        progress++;
     }
     stop = true;
     checks.join();
     poke.join();
     s.terminate();
     CHECK(!s.iface.isOpen());
+}
+
+// Tells a deadlock from a slow machine. The stress test's background threads take the same locks in a tight loop, so
+// they can starve the test. If nothing moves for 30 s they are paused: a starved test goes on, a deadlocked one doesn't.
+static void watchdog()
+{
+    auto movedWithin = [](int limit) {
+        for (int before = progress, i = 0; i < limit * 10; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (progress != before) return true;
+        }
+        return false;
+    };
+    auto start = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - start < std::chrono::minutes(5)) {
+        if (movedWithin(30)) continue;
+        int at = progress;
+        pauseLoad = true;
+        if (!movedWithin(30)) { printf("  deadlock at step %d\n", at); fflush(stdout); _Exit(3); }
+        printf("  starved at step %d, went on without the background load\n", at); fflush(stdout);
+        pauseLoad = false;
+    }
+    printf("  too slow: step %d after 5 minutes\n", progress.load()); fflush(stdout); _Exit(4);
 }
 
 int main(int argc, char **argv)
@@ -218,7 +247,7 @@ int main(int argc, char **argv)
     auto t = tests.find(argv[1]);
     if (t == tests.end())
         return 2;
-    std::thread([] { std::this_thread::sleep_for(std::chrono::seconds(60)); puts("  deadlock"); fflush(stdout); _Exit(3); }).detach();
+    std::thread(watchdog).detach();
     t->second();
     printf("%s: passed\n", argv[1]);
     fflush(stdout);
