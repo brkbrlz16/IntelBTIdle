@@ -3,7 +3,7 @@
 //  Just enough of IOKit, IOUSBHostFamily and Lilu to run IntelBTIdle.cpp in a host process. What the tests depend on
 //  behaves as in the kernel:
 //    - IOUSBHostInterface::open/close take the interface's recursive work loop gate, then the arbitration lock
-//    - thread_call_cancel_wait doesn't wait for a running call if it cancelled a pending one (XNU thread_call.c)
+//    - thread_call_free may be called from inside the call itself (XNU thread_call.c)
 //    - routeMultiple reports failure only through its return value (Lilu clears the error itself)
 //  One second of the driver's time is kSecondUs of real time.
 //
@@ -85,6 +85,8 @@ struct OSIterator : OSObject {
 struct IOWorkLoop {
     typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *);
     std::recursive_mutex gate;
+    void retain() {}
+    void release() {}
     IOReturn runAction(Action a, OSObject *t, void *p0 = nullptr, void *p1 = nullptr, void *p2 = nullptr, void *p3 = nullptr) {
         std::lock_guard<std::recursive_mutex> g(gate);
         return a(t, p0, p1, p2, p3);
@@ -194,7 +196,7 @@ typedef void *thread_call_param_t;
 struct ThreadCall {
     void (*func)(void *, void *); void *arg;
     std::mutex m; std::condition_variable cv;
-    bool pending {false}, dead {false}; uint64_t deadline {0};
+    bool pending {false}, dead {false}, freedInside {false}; uint64_t deadline {0};
     int running {0};
     std::thread timer;
 };
@@ -214,20 +216,23 @@ inline thread_call_t thread_call_allocate(void (*f)(void *, void *), void *arg) 
             l.unlock(); c->func(c->arg, nullptr); l.lock();
             c->running--; c->cv.notify_all();
         }
+        bool own = c->freedInside;
+        l.unlock();
+        if (own) delete c;
     });
     return c;
 }
 inline bool thread_call_enter_delayed(thread_call_t c, uint64_t deadline) {
     std::lock_guard<std::mutex> l(c->m); bool was = c->pending; c->pending = true; c->deadline = deadline; c->cv.notify_all(); return was;
 }
-inline bool thread_call_cancel_wait(thread_call_t c) {
-    std::unique_lock<std::mutex> l(c->m);
-    if (c->pending) { c->pending = false; return true; }
-    while (c->running) c->cv.wait_for(l, std::chrono::milliseconds(1));
-    return false;
+inline bool thread_call_cancel(thread_call_t c) {
+    std::lock_guard<std::mutex> l(c->m); bool was = c->pending; c->pending = false; return was;
 }
 inline void thread_call_free(thread_call_t c) {
-    { std::lock_guard<std::mutex> l(c->m); c->dead = true; c->cv.notify_all(); }
+    bool inside = std::this_thread::get_id() == c->timer.get_id();
+    if (inside) c->timer.detach();
+    { std::lock_guard<std::mutex> l(c->m); c->dead = true; c->freedInside = inside; c->cv.notify_all(); }
+    if (inside) return;
     c->timer.join(); delete c;
 }
 

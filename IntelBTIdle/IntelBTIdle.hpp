@@ -77,10 +77,12 @@ private:
     static constexpr uint32_t kSafetyPollSeconds = 60;   // with the close route in place
     static constexpr uint32_t kFallbackPollSeconds = 5;  // without it (1.7.0 behaviour)
     static void tryOpenThunk(thread_call_param_t self, thread_call_param_t);
+    static IOReturn tryOpenGated(OSObject *target, void *, void *, void *, void *);
     static IOReturn openGated(OSObject *target, void *result, void *, void *, void *);
     static IOReturn closeGated(OSObject *target, void *, void *, void *, void *);
     enum OpenResult { Opened, Busy, OtherOwner, Failed };
     void tryOpen();
+    bool isTerminating();
     OpenResult openIfFree();
     bool closeIfHeld();
     IOReturn onWorkLoop(IOWorkLoop::Action action, void *arg = nullptr);
@@ -91,6 +93,7 @@ private:
     // Retained from start() to free(): the open/close routes can still hold a reference to this driver while it stops.
     // The lock and the thread call are freed in free() for the same reason.
     IOUSBHostInterface *interface {nullptr};
+    IOWorkLoop *workLoop {nullptr};  // the interface's; its gate also serialises the checks
     thread_call_t retryCall {nullptr};
     // Protects terminating and nextCheck. Nothing else is taken while it is held. There is deliberately no lock around
     // open and close: IOUSBHostInterface takes its work loop's gate for them and clients may call open with that gate

@@ -154,6 +154,8 @@ Started as a standalone copy of IntelBTPatcher PR #3's idle policy, for setups t
 
 1.9.3 (also contributed by amane1234) fixes failed routes being reported as working (the holder could then lock `bluetoothd` out), a deadlock when a client opens an interface with the USB work loop held, a check that could still be running after the holder had shut down (controller unplugged or reset), and an interface staying free for up to a minute after a client closed it during a check or failed to open it. It also takes interfaces that were matched before Lilu had patched IOUSBHostFamily.
 
+1.9.4 fixes a rare deadlock when the controller disappears (wake, USB reset) exactly while a check runs: macOS shuts the holder down with the USB work loop held, and the holder waited for a check that needed the same work loop.
+
 ## Credits and license
 
 - Idle-policy logic: rodgod-rr, [lshbluesky/IntelBluetoothFirmware PR #3](https://github.com/lshbluesky/IntelBluetoothFirmware/pull/3)

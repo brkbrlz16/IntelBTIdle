@@ -691,11 +691,14 @@ bool IntelBTIdleBTInterface::start(IOService *provider)
     interface = OSDynamicCast(IOUSBHostInterface, provider);
     if (interface)
         interface->retain();
+    workLoop = interface ? interface->getWorkLoop() : nullptr;
+    if (workLoop)
+        workLoop->retain();
     lock = IOLockAlloc();
     retryCall = thread_call_allocate(tryOpenThunk, this);
     const StandardUSB::InterfaceDescriptor *descriptor = interface ? interface->getInterfaceDescriptor() : nullptr;
     number = descriptor ? descriptor->bInterfaceNumber : 0xFF;
-    bool ok = interface && lock && retryCall;
+    bool ok = interface && workLoop && lock && retryCall;
     if (ok && !btIfRegister(interface, this)) {
         btIfLog(interface, "declined, holder registry full");
         ok = false;
@@ -722,14 +725,26 @@ void IntelBTIdleBTInterface::schedule(uint32_t seconds)
     IOLockLock(lock);
     if (!terminating && (nextCheck == 0 || deadline < nextCheck)) {
         nextCheck = deadline;
-        thread_call_enter_delayed(retryCall, deadline);
+        // Every armed or running check owns a reference, so shutDown() doesn't have to wait for one.
+        retain();
+        if (thread_call_enter_delayed(retryCall, deadline))
+            release();  // was armed already and has its reference
     }
     IOLockUnlock(lock);
 }
 
 void IntelBTIdleBTInterface::tryOpenThunk(thread_call_param_t self, thread_call_param_t)
 {
-    static_cast<IntelBTIdleBTInterface *>(self)->tryOpen();
+    auto holder = static_cast<IntelBTIdleBTInterface *>(self);
+    holder->onWorkLoop(tryOpenGated);
+    // Can be the last reference; a thread call may free itself while it runs.
+    holder->release();
+}
+
+IOReturn IntelBTIdleBTInterface::tryOpenGated(OSObject *target, void *, void *, void *, void *)
+{
+    static_cast<IntelBTIdleBTInterface *>(target)->tryOpen();
+    return kIOReturnSuccess;
 }
 
 void IntelBTIdleBTInterface::publishState(const char *state)
@@ -746,8 +761,7 @@ void IntelBTIdleBTInterface::publishState(const char *state)
 // makes each pair one step for every other client, without a lock of our own (see the lock's comment in the header).
 IOReturn IntelBTIdleBTInterface::onWorkLoop(IOWorkLoop::Action action, void *arg)
 {
-    IOWorkLoop *workLoop = interface->getWorkLoop();
-    return workLoop ? workLoop->runAction(action, this, arg) : action(this, arg, nullptr, nullptr, nullptr);
+    return workLoop->runAction(action, this, arg);
 }
 
 IOReturn IntelBTIdleBTInterface::openGated(OSObject *target, void *result, void *, void *, void *)
@@ -784,6 +798,16 @@ bool IntelBTIdleBTInterface::closeIfHeld()
     return onWorkLoop(closeGated) == kIOReturnSuccess;
 }
 
+bool IntelBTIdleBTInterface::isTerminating()
+{
+    IOLockLock(lock);
+    bool result = terminating;
+    IOLockUnlock(lock);
+    return result;
+}
+
+// Runs with the work loop's gate held. shutDown() sets terminating and then takes the gate to close, so a check either
+// finishes before that close or sees terminating here and doesn't touch the interface any more.
 void IntelBTIdleBTInterface::tryOpen()
 {
     IOLockLock(lock);
@@ -861,6 +885,11 @@ void IntelBTIdleBTInterface::tryOpen()
         schedule(kConfirmSeconds);
         return;
     }
+    if (isTerminating()) {
+        // open() may let go of the gate while it sleeps, so shutDown() can have run its close before this open finished.
+        closeIfHeld();
+        return;
+    }
     IOReturn ret = interface->setIdlePolicy(idleTimeoutMs);
     if (ret == kIOReturnSuccess)
         interface->setProperty("IdlePolicyMs", idleTimeoutMs, 32);
@@ -887,27 +916,23 @@ IOReturn IntelBTIdleBTInterface::message(UInt32 type, IOService *provider, void 
     return IOService::message(type, provider, argument);
 }
 
-// Cancels a pending check and waits for a running one. thread_call_cancel_wait only waits if it had nothing to cancel, and a
-// check can be running and armed again at the same time, so repeat until there was nothing to cancel. The caller makes sure
-// that no new check is armed.
-static void cancelChecks(thread_call_t call)
-{
-    if (call)
-        while (thread_call_cancel_wait(call)) {}
-}
-
-// Stops the holder for good. Order matters: first no new checks, then no running check, then close, and only then
-// leave the registry. Unregistering before the close would leave a window in which the interface is still held but
-// the open route can no longer find it to hand it over.
+// Stops the holder for good. Order matters: first no new checks, then close, and only then leave the registry.
+// Unregistering before the close would leave a window in which the interface is still held but the open route can no
+// longer find it to hand it over.
+// Must never wait for a running check: IOService calls willTerminate and stop with the interface's gate held (see
+// _workLoopAction in XNU's IOService.cpp), and the check needs that gate.
 void IntelBTIdleBTInterface::shutDown()
 {
+    bool cancelled = false;
     if (lock) {
         IOLockLock(lock);
         terminating = true;
+        cancelled = retryCall && thread_call_cancel(retryCall);
         IOLockUnlock(lock);
     }
-    cancelChecks(retryCall);
-    if (interface)
+    if (cancelled)
+        release();  // the reference of the armed check
+    if (workLoop)
         closeIfHeld();
     btIfUnregister(this);
 }
@@ -926,9 +951,9 @@ void IntelBTIdleBTInterface::stop(IOService *provider)
 
 void IntelBTIdleBTInterface::free()
 {
-    // Only reached once nothing holds a reference any more, so no route can be using these.
+    // Only reached once nothing holds a reference any more, so no route can be using these and no check is armed. This
+    // can run inside the last check itself, so don't wait for it here.
     if (retryCall) {
-        cancelChecks(retryCall);
         thread_call_free(retryCall);
         retryCall = nullptr;
     }
@@ -936,6 +961,7 @@ void IntelBTIdleBTInterface::free()
         IOLockFree(lock);
         lock = nullptr;
     }
+    OSSafeReleaseNULL(workLoop);
     OSSafeReleaseNULL(interface);
     IOService::free();
 }

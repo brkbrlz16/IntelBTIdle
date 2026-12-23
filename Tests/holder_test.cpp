@@ -53,7 +53,12 @@ struct Setup {
         return holder != nullptr;
     }
     bool held() { return holder && iface.isOpen(holder); }
-    void terminate() { holder->willTerminate(&iface, 0); holder->stop(&iface); holder->release(); holder = nullptr; }
+    void terminate() {
+        holder->willTerminate(&iface, 0); holder->stop(&iface); holder->release(); holder = nullptr;
+        gone();
+    }
+    // The holder is freed, by a check that was still running if need be: its reference on the interface is gone.
+    void gone() { CHECK(eventually(20, [&] { return iface.refs == 1; })); }
 };
 
 // Bluetooth off: taken and given a policy; on: handed over at once; off again: taken back soon.
@@ -136,10 +141,12 @@ static void close_during_check()
     Setup s;
     CHECK(s.iface.open(&s.client));
     std::atomic<bool> done {false};
-    s.client.onGetName = [&] { if (!done.exchange(true)) std::thread([&] { s.iface.close(&s.client); }).join(); };
-    // Without a lock of the holder's around the check, the close goes through on another thread
+    std::thread closer;
+    // The close starts on another thread and has to wait for the gate until the check is over
+    s.client.onGetName = [&] { if (!done) { closer = std::thread([&] { s.iface.close(&s.client); }); seconds(1); done = true; } };
     CHECK(s.match());
     CHECK(eventually(10, [&] { return done.load(); }));
+    closer.join();
     CHECK(eventually(20, [&] { return s.held(); }));
     s.terminate();
 }
@@ -162,6 +169,27 @@ static void terminate_during_check()
         s->terminate();
         s->client.onGetName = nullptr;
         s->iface.close(&s->client);
+        CHECK(!s->iface.isOpen());
+    }
+}
+
+// macOS calls willTerminate and stop with the gate held, while a check waits for that same gate (deadlock before 1.9.4).
+static void terminate_inside_gate()
+{
+    for (int i = 0; i < 40; i++) {
+        static Setup *s = new Setup;
+        CHECK(s->match());
+        if (i % 2) CHECK(eventually(20, [&] { return s->held(); }));
+        s->iface.workLoop.gate.lock();
+        s->holder->schedule(0);
+        seconds(1);
+        s->holder->willTerminate(&s->iface, 0);
+        CHECK(!s->iface.isOpen());
+        s->holder->stop(&s->iface);
+        s->holder->release();
+        s->holder = nullptr;
+        s->iface.workLoop.gate.unlock();
+        s->gone();
         CHECK(!s->iface.isOpen());
     }
 }
@@ -189,7 +217,7 @@ static void stress()
     std::thread checks([&] {
         while (!stop) { waitWhilePaused(); __atomic_store_n(&s.holder->freePolls, 5U, __ATOMIC_SEQ_CST); s.holder->schedule(0); std::this_thread::sleep_for(std::chrono::microseconds(50)); }
     });
-    std::thread poke([&] { while (!stop) { waitWhilePaused(); publishDiag(); } });
+    std::thread poke([&] { while (!stop) { waitWhilePaused(); publishDiag(); std::this_thread::sleep_for(std::chrono::microseconds(50)); } });
     for (int i = 0; i < 3000; i++) {
         bool gated = i % 2;
         if (gated) s.iface.workLoop.gate.lock();
@@ -238,6 +266,7 @@ int main(int argc, char **argv)
         {"basic", basic}, {"open_route_missing", open_route_missing}, {"matched_before_route", matched_before_route},
         {"open_inside_gate", open_inside_gate}, {"client_open_fails", client_open_fails},
         {"close_during_check", close_during_check}, {"terminate_during_check", terminate_during_check},
+        {"terminate_inside_gate", terminate_inside_gate},
         {"seize", seize}, {"stress", stress}
     };
     if (argc < 2) {
