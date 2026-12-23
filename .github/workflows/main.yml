@@ -11,6 +11,24 @@ env:
   PROJECT_TYPE: KEXT
 
 jobs:
+  test:
+    name: Host tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: ["address,undefined", "thread"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          g++ -std=c++17 -g -O1 -fsanitize=${{ matrix.sanitizer }} -DMODULE_VERSION=test -DPRODUCT_NAME=IntelBTIdle -ITests/mock -IIntelBTIdle Tests/holder_test.cpp -o holder_test -pthread
+          failed=0
+          for t in $(./holder_test); do ./holder_test "$t" || { echo "FAILED: $t"; failed=1; }; done
+          exit $failed
+
   build:
     name: Build
     runs-on: macos-26-intel
