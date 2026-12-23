@@ -6,6 +6,7 @@
 #   --debug              Debug build instead of Release
 # Needs Xcode (command line tools) and network access on first run (MacKernelSDK + Lilu, same steps as CI).
 set -eo pipefail # no -u: the Lilu bootstrap script reads unset variables
+usage=$(sed -n 2,7p "$0") # before the cd: $0 can be a relative path
 cd "$(dirname "$0")/.."
 
 cfg=Release; detect=1; cams=()
@@ -15,16 +16,15 @@ while [ $# -gt 0 ]; do
               cams+=("$2"); shift ;;
     --no-detect) detect=0 ;;
     --debug) cfg=Debug ;;
-    *) sed -n 2,7p "$0"; exit 1 ;;
+    *) echo "$usage"; exit 1 ;;
   esac
   shift
 done
 
-if [ ${#cams[@]} -eq 0 ] && [ $detect = 1 ]; then
-  # A camera = a USB device with a Video-class (14) interface.
-  while read -r vid pid name; do
-    id=$(printf '%04x:%04x' "$vid" "$pid"); cams+=("$id"); echo "camera found: $id $name"
-  done < <(/usr/bin/python3 -I -c '
+# Prints "vendor product name" (decimal IDs) for each camera: a USB device with a Video-class (14) interface.
+# A function, because bash 3.2 (macOS) parses quotes inside $(...) unreliably.
+detect_cameras() {
+  /usr/bin/python3 -I -c '
 import plistlib, subprocess
 def ioreg(cls):
     out = subprocess.run(["ioreg", "-a", "-r", "-c", cls], capture_output=True).stdout
@@ -36,18 +36,28 @@ for d in ioreg("IOUSBHostDevice"):
     k = (d.get("idVendor"), d.get("idProduct"))
     if None not in k and k not in seen and any(c.get("IORegistryEntryID") in video for c in d.get("IORegistryEntryChildren", [])):
         seen.add(k); print(k[0], k[1], d.get("USB Product Name", "camera").replace(" ", "_"))
-')
+'
+}
+
+if [ ${#cams[@]} -eq 0 ] && [ $detect = 1 ]; then
+  found=$(detect_cameras) || { echo "camera detection failed: use --camera VID:PID or --no-detect"; exit 1; }
+  while read -r vid pid name; do
+    [ -n "$vid" ] || continue
+    id=$(printf '%04x:%04x' "$vid" "$pid"); cams+=("$id"); echo "camera found: $id $name"
+  done <<< "$found"
   [ ${#cams[@]} -gt 0 ] || echo "no camera found: keeping the Info.plist default"
 fi
 
 [ -d MacKernelSDK ] || git clone --depth 1 https://github.com/acidanthera/MacKernelSDK
 if [ ! -d Lilu.kext ]; then
-  src=$(/usr/bin/curl -Lfs https://raw.githubusercontent.com/acidanthera/Lilu/master/Lilu/Scripts/bootstrap.sh) && eval "$src"
+  src=$(/usr/bin/curl -Lfs https://raw.githubusercontent.com/acidanthera/Lilu/master/Lilu/Scripts/bootstrap.sh) && eval "$src" ||
+    { echo "Lilu SDK bootstrap failed"; exit 1; }
 fi
 
+kext=build/$cfg/IntelBTIdle.kext
+rm -rf "$kext" # an earlier run changed its Info.plist: camera entries of that run must not survive
 xcodebuild -jobs 1 -configuration "$cfg" | tail -n 3
 
-kext=build/$cfg/IntelBTIdle.kext
 plist=$kext/Contents/Info.plist
 if [ ${#cams[@]} -gt 0 ]; then
   pb=/usr/libexec/PlistBuddy; p=:IOKitPersonalities
@@ -61,6 +71,6 @@ if [ ${#cams[@]} -gt 0 ]; then
   done
   $pb -c "Delete $p:tmpcam" "$plist"
   codesign --force --sign - "$kext" # Info.plist changed after the build
-  for z in build/$cfg/IntelBTIdle-*.zip; do ditto -c -k --keepParent "$kext" "$z"; done # one zip only: the original, now with the camera IDs
+  for z in build/$cfg/IntelBTIdle-*.zip; do [ -e "$z" ] || continue; ditto -c -k --keepParent "$kext" "$z"; done # one zip only: the original, now with the camera IDs
 fi
 echo "Done: $kext (cameras: ${cams[*]:-default})"

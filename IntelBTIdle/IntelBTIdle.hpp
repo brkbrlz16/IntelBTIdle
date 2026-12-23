@@ -15,6 +15,7 @@
 #include <Headers/kern_patcher.hpp>
 #include <kern/thread_call.h>
 
+#include <IOKit/IOWorkLoop.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
 #include <IOKit/usb/IOUSBHostInterface.h>
 #include <IOKit/usb/IOUSBHostPipe.h>
@@ -63,8 +64,11 @@ public:
     bool willTerminate(IOService *provider, IOOptionBits options) override;
     IOReturn message(UInt32 type, IOService *provider, void *argument) override;
 
-    // Called from the IOUSBHostInterface::open route before any open: closes this driver's session if it holds iface.
-    static void handOver(IOUSBHostInterface *iface, IOService *client);
+    // Called from the IOUSBHostInterface::open route: gives iface up if this driver holds it, calls the original open
+    // and keeps this driver from taking iface meanwhile.
+    using OpenFunction = bool (*)(void *, IOService *, IOOptionBits, void *);
+    static bool openForClient(OpenFunction original, IOUSBHostInterface *iface, IOService *client, IOOptionBits options,
+                              void *arg);
     // Called from the IOUSBHostInterface::close route after a close by another client: checks again soon.
     static void otherClosed(IOUSBHostInterface *iface, IOService *client);
 
@@ -73,22 +77,31 @@ private:
     static constexpr uint32_t kSafetyPollSeconds = 60;   // with the close route in place
     static constexpr uint32_t kFallbackPollSeconds = 5;  // without it (1.7.0 behaviour)
     static void tryOpenThunk(thread_call_param_t self, thread_call_param_t);
+    static IOReturn openGated(OSObject *target, void *result, void *, void *, void *);
+    static IOReturn closeGated(OSObject *target, void *, void *, void *, void *);
+    enum OpenResult { Opened, Busy, OtherOwner, Failed };
     void tryOpen();
-    void yieldTo(IOService *client);
+    OpenResult openIfFree();
+    bool closeIfHeld();
+    IOReturn onWorkLoop(IOWorkLoop::Action action, void *arg = nullptr);
     void schedule(uint32_t seconds);
-    void closeInterface();
     void shutDown();
     void publishState(const char *state);
 
+    // Retained from start() to free(): the open/close routes can still hold a reference to this driver while it stops.
+    // The lock and the thread call are freed in free() for the same reason.
     IOUSBHostInterface *interface {nullptr};
     thread_call_t retryCall {nullptr};
-    // The locks and the thread call are freed in free(), not stop(): the open/close routes can still hold a
-    // reference to this driver while it stops.
-    IOLock *lock {nullptr};      // protects terminating
-    IOLock *opLock {nullptr};    // serialises open/close of the interface
+    // Protects terminating and nextCheck. Nothing else is taken while it is held. There is deliberately no lock around
+    // open and close: IOUSBHostInterface takes its work loop's gate for them and clients may call open with that gate
+    // already held, so a lock of our own would be taken in both orders.
+    IOLock *lock {nullptr};
     bool terminating {false};
-    uint32_t tries {0};
+    uint64_t nextCheck {0};      // deadline of the pending check, 0 if none
+    // Accessed atomically
+    uint32_t clientOpens {0};    // calls of IOUSBHostInterface::open by other clients in progress
     uint32_t freePolls {0};
+    uint32_t tries {0};          // only used by tryOpen()
     unsigned number {0xFF};
 };
 

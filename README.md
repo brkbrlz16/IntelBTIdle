@@ -76,7 +76,7 @@ Optional. Run this **on the Hackintosh itself**. It finds your USB camera(s), bu
 ```bash
 git clone https://github.com/brkbrlz16/IntelBTIdle
 cd IntelBTIdle
-scripts/build.sh
+bash scripts/build.sh
 ```
 
 You need Xcode (or the command line tools) and network access on the first run: it downloads MacKernelSDK and Lilu, the same steps as the CI workflow. The result is `build/Release/IntelBTIdle.kext` and the matching `IntelBTIdle-<version>-<config>.zip` next to it (both carry your camera IDs). Copy the kext to `EFI/OC/Kexts/` as usual.
@@ -112,6 +112,10 @@ With `RenameCamera` on, IntelBTIdle sets the camera's registry name and its `USB
 
 More than one camera? Duplicate the entry (`IntelBTIdleCamera-2`, …) with the other IDs. Remember to redo your edit after updating the kext.
 
+## Tests
+
+`Tests/holder_test.cpp` runs the real driver code against a small mock of IOKit and Lilu (`Tests/mock`), without macOS or a controller. The build commands are at the top of the file; CI runs it on every push.
+
 ## Boot-args
 
 None are needed. These only turn things off:
@@ -135,7 +139,7 @@ ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
 | Key | Meaning |
 |---|---|
 | `Version`, `IdleTimeoutMs` | version and timeout in use |
-| `HookRouted`, `OpenHookRouted`, `CloseHookRouted` (+ `…RouteError`) | whether each of the three routes is in place (`RouteError` 0 = fine). Without `open`, the interface holder doesn't run. Without `close`, it checks every 5 s instead. |
+| `HookRouted`, `OpenHookRouted`, `CloseHookRouted` (+ `…RouteError`) | whether each of the three routes is in place (`RouteError` 0 = in place, 1 = failed, 4294967295 = not tried yet). Without `open`, the interface holder doesn't run. Without `close`, it checks every 5 s instead. |
 | `PolicyApplied`, `LastResult` | Bluetooth idle policies set, and the last change |
 | `InterfaceFoundZero`, `PipeFoundZero` | policies found reset to 0 (a few after each Bluetooth start or wake are normal). With Bluetooth off, the holder puts a reset interface policy back at its next check. |
 | `BTInterface0`, `BTInterface1` | who has each Bluetooth interface open, and its current idle policy |
@@ -148,11 +152,13 @@ ioreg -rc IOResources -w0 -d1 | grep '"IntelBTIdle"'
 
 Started as a standalone copy of IntelBTPatcher PR #3's idle policy, for setups that can't use IntelBTPatcher because they need BTLEAdvFixup. Measurements then showed that macOS also ignores the policy whenever `bluetoothd` closes the interfaces (Bluetooth off), hence the interface holder (1.7.0) and the open/close routes (1.7.0/1.8.0). Earlier versions also took IntelBluetoothFirmware out of the power tree and filtered `bluetoothd`'s idle assertions. Testing showed neither was needed, so both are gone. Since 1.9.0, camera support is driven by Info.plist instead of a hard-coded ID. 1.9.1 fixes a possible deadlock when another client seizes a held interface, makes the diagnostics thread-safe, restores the holder's idle policy after it is reset (for example on wake), and gives the holder its own match category so it never competes with other interface drivers (contributed by amane1234). 1.9.2 adds the optional camera rename.
 
+1.9.3 (also contributed by amane1234) fixes failed routes being reported as working (the holder could then lock `bluetoothd` out), a deadlock when a client opens an interface with the USB work loop held, a check that could still be running after the holder had shut down (controller unplugged or reset), and an interface staying free for up to a minute after a client closed it during a check or failed to open it. It also takes interfaces that were matched before Lilu had patched IOUSBHostFamily.
+
 ## Credits and license
 
 - Idle-policy logic: rodgod-rr, [lshbluesky/IntelBluetoothFirmware PR #3](https://github.com/lshbluesky/IntelBluetoothFirmware/pull/3)
 - IntelBTPatcher / IntelBluetoothFirmware: zxystd, OpenIntelWireless, lshbluesky
-- 1.9.1 robustness fixes and `scripts/build.sh`: [amane1234](https://github.com/amane1234/IntelBTIdle)
+- **[amane1234](https://github.com/amane1234/IntelBTIdle)**: the 1.9.1 and 1.9.3 driver fixes (deadlocks, route checks, thread safety, shutdown), `scripts/build.sh` and the automated tests
 - Project and CI template: acidanthera (Lilu, MacKernelSDK)
 - Written with Claude (Anthropic)
 

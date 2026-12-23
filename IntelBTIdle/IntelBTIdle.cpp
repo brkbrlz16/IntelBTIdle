@@ -27,6 +27,8 @@
 //
 //  Diagnostics: the plugin publishes its state as the "IntelBTIdle" dictionary on IOResources.
 //
+//  Contributors: amane1234 (1.9.1 and 1.9.3 fixes, tests)
+//
 //  SPDX-License-Identifier: GPL-3.0-only
 //
 
@@ -57,6 +59,10 @@ static bool pluginActive = false;
 // Protects diag. A leaf lock: nothing else is ever taken while it is held.
 static IOLock *diagLock = nullptr;
 
+// Held while the diagnostics dictionary is built and set, so an older snapshot never replaces a newer one. Only
+// diagLock and IOResources' own property lock are taken while it is held.
+static IOLock *publishLock = nullptr;
+
 #define VENDOR_USB_INTEL            0x8087
 #define kUSBWirelessControllerClass 0xE0
 #define kCameraMarkProperty         "IntelBTIdleCamera"
@@ -81,6 +87,7 @@ static KernelPatcher::KextInfo kextIOUSBHostFamily {
 
 static struct {
     bool kextSeen {false};
+    // Route errors: -1 not tried yet, 0 in place, 1 failed
     bool hookRouted {false};
     int routeError {-1};
     bool openHookRouted {false};
@@ -140,6 +147,14 @@ static void diagInc(uint32_t &counter)
     counter++;
 }
 
+// A route flag or error in diag; the holders read them on other threads than the one that sets them.
+template <typename T>
+static T diagGet(const T &field)
+{
+    DiagGuard guard;
+    return field;
+}
+
 static void publishDiag()
 {
     IOService *resources = IOService::getResourceService();
@@ -148,6 +163,8 @@ static void publishDiag()
         OSSafeReleaseNULL(dict);
         return;
     }
+    if (publishLock)
+        IOLockLock(publishLock);
     // Build the dictionary from a consistent snapshot, but set it on IOResources outside diagLock.
     IOLock *heldLock = diagLock;
     if (heldLock)
@@ -198,6 +215,8 @@ static void publishDiag()
         IOLockUnlock(heldLock);
 
     resources->setProperty("IntelBTIdle", dict);
+    if (publishLock)
+        IOLockUnlock(publishLock);
     dict->release();
 }
 
@@ -319,6 +338,7 @@ void IntelBTIdlePlugin::init()
 {
     callbackIBTIdle = this;
     diagLock = IOLockAlloc();
+    publishLock = IOLockAlloc();
     PE_parse_boot_argn("ibtidle", &idleTimeoutMs, sizeof(idleTimeoutMs));
     SYSLOG(DRV_NAME, "%s starting, idle timeout %u ms", xStringify(MODULE_VERSION), idleTimeoutMs);
     if (idleTimeoutMs == 0) {
@@ -349,20 +369,24 @@ void IntelBTIdlePlugin::processKext(KernelPatcher &patcher, size_t index, mach_v
     if (kextIOUSBHostFamily.loadIndex != index)
         return;
 
-    diag.kextSeen = true;
+    {
+        DiagGuard guard;
+        diag.kextSeen = true;
+    }
 
     // Each route is requested separately, so a symbol missing on some macOS version only disables its own feature.
+    // Only the return value tells whether a route is in place: routeMultiple logs and clears the patcher's error itself.
     auto route = [&](const char *symbol, void *replacement, mach_vm_address_t &original, bool &routed, int &error) {
         KernelPatcher::RouteRequest request {symbol, replacement, original};
-        patcher.routeMultiple(index, &request, 1, address, size);
-        error = static_cast<int>(patcher.getError());
-        if (patcher.getError() == KernelPatcher::Error::NoError) {
-            routed = true;
-            SYSLOG(DRV_NAME, "routed %s", symbol);
-        } else {
-            SYSLOG(DRV_NAME, "failed to resolve %s, error = %d", symbol, static_cast<int>(patcher.getError()));
-            patcher.clearError();
+        patcher.clearError();
+        bool ok = patcher.routeMultiple(index, &request, 1, address, size);
+        patcher.clearError();
+        {
+            DiagGuard guard;
+            routed = ok;
+            error = ok ? 0 : 1;
         }
+        SYSLOG(DRV_NAME, "%s %s", ok ? "routed" : "failed to route", symbol);
     };
 
     route("__ZN18IOUSBHostInterface8copyPipeEh", reinterpret_cast<void *>(newCopyPipe), orgCopyPipe,
@@ -423,6 +447,8 @@ void IntelBTIdlePlugin::enableIdlePolicy(IOService *service, void *pipe, uint8_t
         if (interfaceBefore == 0)
             diagInc(diag.interfaceFoundZero);
         interfaceRet = interface->IOUSBHostInterface::setIdlePolicy(idleTimeoutMs);
+        if (interfaceRet == kIOReturnSuccess)
+            interface->setProperty("IdlePolicyMs", idleTimeoutMs, 32);
     }
 
     bool pipePolicy = (address == 0x81 || address == 0x82) && interfaceNumber == 0;
@@ -449,8 +475,6 @@ void IntelBTIdlePlugin::enableIdlePolicy(IOService *service, void *pipe, uint8_t
            address, pipeRet);
     if (interfaceRet == kIOReturnSuccess && pipeRet == kIOReturnSuccess) {
         diagInc(diag.policyApplied);
-        if (setInterface)
-            interface->setProperty("IdlePolicyMs", idleTimeoutMs, 32);
         changed = true;
     }
     // The Bluetooth stack opens pipes very often: a policy that keeps failing the same way is published once.
@@ -527,10 +551,18 @@ static IntelBTIdleBTInterface *btIfLookup(IOUSBHostInterface *iface, IOService *
     return drv;
 }
 
+static void btIfLog(IOUSBHostInterface *interface, const char *what, IOReturn ret = kIOReturnSuccess)
+{
+    const StandardUSB::InterfaceDescriptor *descriptor = interface ? interface->getInterfaceDescriptor() : nullptr;
+    diagSet(diag.btIfLast, "if %u: %s (0x%x)", descriptor ? descriptor->bInterfaceNumber : 0xFF, what, ret);
+    publishDiag();
+}
+
 bool IntelBTIdlePlugin::newInterfaceOpen(void *that, IOService *forClient, IOOptionBits options, void *arg)
 {
-    IntelBTIdleBTInterface::handOver(static_cast<IOUSBHostInterface *>(that), forClient);
-    return FunctionCast(newInterfaceOpen, callbackIBTIdle->orgInterfaceOpen)(that, forClient, options, arg);
+    auto original = FunctionCast(newInterfaceOpen, callbackIBTIdle->orgInterfaceOpen);
+    return IntelBTIdleBTInterface::openForClient(original, static_cast<IOUSBHostInterface *>(that), forClient, options,
+                                                 arg);
 }
 
 void IntelBTIdlePlugin::newInterfaceClose(void *that, IOService *forClient, IOOptionBits options)
@@ -539,20 +571,48 @@ void IntelBTIdlePlugin::newInterfaceClose(void *that, IOService *forClient, IOOp
     IntelBTIdleBTInterface::otherClosed(static_cast<IOUSBHostInterface *>(that), forClient);
 }
 
-void IntelBTIdleBTInterface::handOver(IOUSBHostInterface *iface, IOService *client)
+bool IntelBTIdleBTInterface::openForClient(OpenFunction original, IOUSBHostInterface *iface, IOService *client,
+                                           IOOptionBits options, void *arg)
 {
     IntelBTIdleBTInterface *drv = btIfLookup(iface, client);
-    if (drv) {
-        drv->yieldTo(client);
-        drv->release();
+    if (!drv)
+        return original(iface, client, options, arg);
+
+    diagInc(diag.btIfOtherOpens);
+    // From here on openIfFree() doesn't open. One that got past that check before is either waiting for the gate or
+    // done: closeIfHeld() waits for the gate too, so it sees the result.
+    __atomic_fetch_add(&drv->clientOpens, 1U, __ATOMIC_SEQ_CST);
+    bool yielded = drv->closeIfHeld();
+    bool opened = original(iface, client, options, arg);
+    if (!opened && drv->closeIfHeld()) {
+        // This driver got in between after all (an interface whose open doesn't use the gate closeIfHeld() takes)
+        yielded = true;
+        opened = original(iface, client, options, arg);
     }
+    __atomic_store_n(&drv->freePolls, 0U, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(&drv->clientOpens, 1U, __ATOMIC_SEQ_CST);
+
+    if (yielded) {
+        diagInc(diag.btIfYielded);
+        char what[96];
+        const char *cls = client && client->getMetaClass() ? client->getMetaClass()->getClassName() : "?";
+        snprintf(what, sizeof(what), "%s %s", opened ? "handed over to" : "given up, but not opened by", cls);
+        btIfLog(iface, what);
+        drv->publishState("handed over");
+    } else {
+        publishDiag();
+    }
+    // Look again soon: to publish who has it, and to take it back if the client's open failed.
+    drv->schedule(kConfirmSeconds);
+    drv->release();
+    return opened;
 }
 
 void IntelBTIdleBTInterface::otherClosed(IOUSBHostInterface *iface, IOService *client)
 {
     IntelBTIdleBTInterface *drv = btIfLookup(iface, client);
     if (drv) {
-        // Only schedules a check: never opens or takes opLock here, since this runs inside someone else's close.
+        // Only schedules a check: never opens here, since this runs inside someone else's close.
         diagInc(diag.btIfOtherCloses);
         drv->schedule(kConfirmSeconds);
         drv->release();
@@ -560,13 +620,6 @@ void IntelBTIdleBTInterface::otherClosed(IOUSBHostInterface *iface, IOService *c
 }
 
 OSDefineMetaClassAndStructors(IntelBTIdleBTInterface, IOService)
-
-static void btIfLog(IOUSBHostInterface *interface, const char *what, IOReturn ret = kIOReturnSuccess)
-{
-    const StandardUSB::InterfaceDescriptor *descriptor = interface ? interface->getInterfaceDescriptor() : nullptr;
-    diagSet(diag.btIfLast, "if %u: %s (0x%x)", descriptor ? descriptor->bInterfaceNumber : 0xFF, what, ret);
-    publishDiag();
-}
 
 // The client that has the interface open, as "name (class)".
 static void interfaceOwner(IOUSBHostInterface *interface, char *out, size_t outSize)
@@ -606,8 +659,9 @@ IOService *IntelBTIdleBTInterface::probe(IOService *provider, SInt32 *score)
         publishDiag();
         return nullptr;
     }
-    // Without the open handover, holding the interface would lock bluetoothd out (the 1.6.x failure).
-    if (!diag.openHookRouted || !btIfRegistryLock) {
+    // Without the open handover, holding the interface would lock bluetoothd out (the 1.6.x failure). The interface can
+    // be matched before Lilu has patched IOUSBHostFamily; tryOpen() waits for the route then.
+    if (diagGet(diag.openRouteError) > 0 || !btIfRegistryLock) {
         diagSet(diag.btIfLast, "if %u: declined, open handover not available", ifNumber);
         publishDiag();
         return nullptr;
@@ -633,23 +687,23 @@ bool IntelBTIdleBTInterface::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
+    // Released in free(), which also runs if this function fails.
     interface = OSDynamicCast(IOUSBHostInterface, provider);
+    if (interface)
+        interface->retain();
     lock = IOLockAlloc();
-    opLock = IOLockAlloc();
     retryCall = thread_call_allocate(tryOpenThunk, this);
-    bool ok = interface && lock && opLock && retryCall;
+    const StandardUSB::InterfaceDescriptor *descriptor = interface ? interface->getInterfaceDescriptor() : nullptr;
+    number = descriptor ? descriptor->bInterfaceNumber : 0xFF;
+    bool ok = interface && lock && retryCall;
     if (ok && !btIfRegister(interface, this)) {
         btIfLog(interface, "declined, holder registry full");
         ok = false;
     }
     if (!ok) {
-        // free() releases the locks and the thread call.
-        interface = nullptr;
         IOService::stop(provider);
         return false;
     }
-    const StandardUSB::InterfaceDescriptor *descriptor = interface->getInterfaceDescriptor();
-    number = descriptor ? descriptor->bInterfaceNumber : 0xFF;
     btIfLog(interface, "matched, waiting for firmware");
     // Never open from start(): IntelBluetoothFirmware opens interface 0 itself while it uploads the firmware.
     schedule(1);
@@ -660,15 +714,17 @@ void IntelBTIdleBTInterface::schedule(uint32_t seconds)
 {
     if (!lock || !retryCall)
         return;
-    IOLockLock(lock);
-    bool skip = terminating;
-    IOLockUnlock(lock);
-    if (skip)
-        return;
-    // A pending check is moved to the new deadline.
     uint64_t deadline;
     clock_interval_to_deadline(seconds, kSecondScale, &deadline);
-    thread_call_enter_delayed(retryCall, deadline);
+    // Armed under the lock, so shutDown() can't miss a check armed after it set terminating. A pending check is only
+    // moved forward: the regular check a running tryOpen() asks for at its end must not put off the one a client's
+    // close asked for meanwhile.
+    IOLockLock(lock);
+    if (!terminating && (nextCheck == 0 || deadline < nextCheck)) {
+        nextCheck = deadline;
+        thread_call_enter_delayed(retryCall, deadline);
+    }
+    IOLockUnlock(lock);
 }
 
 void IntelBTIdleBTInterface::tryOpenThunk(thread_call_param_t self, thread_call_param_t)
@@ -678,71 +734,110 @@ void IntelBTIdleBTInterface::tryOpenThunk(thread_call_param_t self, thread_call_
 
 void IntelBTIdleBTInterface::publishState(const char *state)
 {
-    if (number > 1 || !opLock)
+    if (number > 1)
         return;
-    IOLockLock(opLock);
-    uint32_t policy = interface ? interface->getIdlePolicy() : 0;
-    IOLockUnlock(opLock);
-    char text[sizeof(diag.btIfState[0])];
-    snprintf(text, sizeof(text), "%s, policy %u ms", state, policy);
+    uint32_t policy = interface->getIdlePolicy();
     // Only publish when the state actually changed, so the periodic check doesn't rebuild the dictionary.
-    if (diagSet(diag.btIfState[number], "%s", text))
+    if (diagSet(diag.btIfState[number], "%s, policy %u ms", state, policy))
         publishDiag();
+}
+
+// IOUSBHostInterface::open and close run on the interface's work loop. Doing the checks that belong to them there as well
+// makes each pair one step for every other client, without a lock of our own (see the lock's comment in the header).
+IOReturn IntelBTIdleBTInterface::onWorkLoop(IOWorkLoop::Action action, void *arg)
+{
+    IOWorkLoop *workLoop = interface->getWorkLoop();
+    return workLoop ? workLoop->runAction(action, this, arg) : action(this, arg, nullptr, nullptr, nullptr);
+}
+
+IOReturn IntelBTIdleBTInterface::openGated(OSObject *target, void *result, void *, void *, void *)
+{
+    auto self = static_cast<IntelBTIdleBTInterface *>(target);
+    auto &out = *static_cast<OpenResult *>(result);
+    if (__atomic_load_n(&self->clientOpens, __ATOMIC_SEQ_CST))
+        out = Busy;
+    else if (self->interface->isOpen())
+        out = OtherOwner;
+    else
+        out = self->interface->open(self) ? Opened : Failed;
+    return kIOReturnSuccess;
+}
+
+IOReturn IntelBTIdleBTInterface::closeGated(OSObject *target, void *, void *, void *, void *)
+{
+    auto self = static_cast<IntelBTIdleBTInterface *>(target);
+    if (!self->interface->isOpen(self))
+        return kIOReturnNotOpen;
+    self->interface->close(self);
+    return kIOReturnSuccess;
+}
+
+IntelBTIdleBTInterface::OpenResult IntelBTIdleBTInterface::openIfFree()
+{
+    OpenResult result = Failed;
+    onWorkLoop(openGated, &result);
+    return result;
+}
+
+bool IntelBTIdleBTInterface::closeIfHeld()
+{
+    return onWorkLoop(closeGated) == kIOReturnSuccess;
 }
 
 void IntelBTIdleBTInterface::tryOpen()
 {
-    if (!lock || !opLock)
-        return;
     IOLockLock(lock);
+    nextCheck = 0;
     bool skip = terminating;
     IOLockUnlock(lock);
     if (skip)
         return;
 
-    const uint32_t pollSeconds = diag.closeHookRouted ? kSafetyPollSeconds : kFallbackPollSeconds;
-
-    IOLockLock(opLock);
-    if (!interface) {
-        IOLockUnlock(opLock);
+    const int openRouteError = diagGet(diag.openRouteError);
+    if (openRouteError > 0) {
+        // Never hold the interface without the handover, see probe().
+        publishState("not held, open handover not available");
+        return;
+    }
+    if (openRouteError < 0) {
+        publishState("waiting for the open route");
+        schedule(1);
         return;
     }
 
     IOUSBHostDevice *device = OSDynamicCast(IOUSBHostDevice, interface->getProvider());
     OSBoolean *loaded = device ? OSDynamicCast(OSBoolean, device->getProperty("FirmwareLoaded")) : nullptr;
     if (!loaded || !loaded->isTrue()) {
-        IOLockUnlock(opLock);
         // Keep waiting for the firmware for about two minutes, then slow down.
         tries++;
         schedule(tries < 120 ? 1 : 10);
         return;
     }
 
+    const uint32_t pollSeconds = diagGet(diag.closeHookRouted) ? kSafetyPollSeconds : kFallbackPollSeconds;
+
     if (interface->isOpen(this)) {
         // The policy can be reset to 0 behind our back (wake, a USB reset). With Bluetooth off nobody opens a pipe,
         // so the copyPipe route never sees it: put it back here, or the device stays awake until the next handover.
         IOReturn ret = kIOReturnSuccess;
         uint32_t before = interface->getIdlePolicy();
-        bool reapplied = before != idleTimeoutMs;
-        if (reapplied)
+        if (before != idleTimeoutMs) {
             ret = interface->setIdlePolicy(idleTimeoutMs);
-        IOLockUnlock(opLock);
-        if (reapplied) {
             if (before == 0)
                 diagInc(diag.interfaceFoundZero);
-            btIfLog(interface, "held, idle policy restored", ret);
+            btIfLog(interface, ret == kIOReturnSuccess ? "held, idle policy restored" :
+                    "held, idle policy could not be restored", ret);
         }
         publishState("held by IntelBTIdle");
-        schedule(pollSeconds);
+        schedule(ret == kIOReturnSuccess ? pollSeconds : min(pollSeconds, 10U));
         return;
     }
 
     if (interface->isOpen()) {
         // bluetoothd (Bluetooth on) or another client has it. Leave it alone; its close will tell us.
-        freePolls = 0;
+        __atomic_store_n(&freePolls, 0U, __ATOMIC_SEQ_CST);
         char owner[64];
         interfaceOwner(interface, owner, sizeof(owner));
-        IOLockUnlock(opLock);
         char state[96];
         snprintf(state, sizeof(state), "open by %s", owner);
         publishState(state);
@@ -751,16 +846,18 @@ void IntelBTIdleBTInterface::tryOpen()
     }
 
     // Nobody has it. Wait for two checks in a row, so a client that is in the middle of reopening it gets there first.
-    if (++freePolls < 2) {
-        IOLockUnlock(opLock);
+    if (__atomic_add_fetch(&freePolls, 1U, __ATOMIC_SEQ_CST) < 2) {
         publishState("free");
         schedule(kConfirmSeconds);
         return;
     }
 
-    if (!interface->open(this)) {
-        IOLockUnlock(opLock);
-        btIfLog(interface, "open failed, will retry");
+    OpenResult result = openIfFree();
+    if (result != Opened) {
+        // Busy or taken meanwhile: a client was faster. Start over with the two checks.
+        __atomic_store_n(&freePolls, 0U, __ATOMIC_SEQ_CST);
+        if (result == Failed && diagSet(diag.btIfLast, "if %u: open failed, will retry", number))
+            publishDiag();
         schedule(kConfirmSeconds);
         return;
     }
@@ -768,60 +865,35 @@ void IntelBTIdleBTInterface::tryOpen()
     if (ret == kIOReturnSuccess)
         interface->setProperty("IdlePolicyMs", idleTimeoutMs, 32);
     diagInc(diag.btIfOpened);
-    IOLockUnlock(opLock);
-    btIfLog(interface, "opened while free, idle policy set", ret);
+    btIfLog(interface, ret == kIOReturnSuccess ? "opened while free, idle policy set" :
+            "opened while free, idle policy failed", ret);
     publishState("held by IntelBTIdle");
-    schedule(pollSeconds);
-}
-
-void IntelBTIdleBTInterface::yieldTo(IOService *client)
-{
-    diagInc(diag.btIfOtherOpens);
-    if (!opLock)
-        return;
-    IOLockLock(opLock);
-    bool held = interface && interface->isOpen(this);
-    if (held)
-        interface->close(this);
-    freePolls = 0;
-    IOLockUnlock(opLock);
-    if (held) {
-        diagInc(diag.btIfYielded);
-        char what[96];
-        const char *cls = client && client->getMetaClass() ? client->getMetaClass()->getClassName() : "?";
-        snprintf(what, sizeof(what), "handed over to %s", cls);
-        btIfLog(interface, what);
-        publishState("handed over");
-    } else {
-        publishDiag();
-    }
-}
-
-void IntelBTIdleBTInterface::closeInterface()
-{
-    if (!opLock)
-        return;
-    IOLockLock(opLock);
-    if (interface && interface->isOpen(this))
-        interface->close(this);
-    IOLockUnlock(opLock);
+    schedule(ret == kIOReturnSuccess ? pollSeconds : min(pollSeconds, 10U));
 }
 
 IOReturn IntelBTIdleBTInterface::message(UInt32 type, IOService *provider, void *argument)
 {
     if (type == kIOMessageServiceIsRequestingClose && provider && provider == interface) {
         // Someone asked for the interface with kIOServiceSeize: give it up straight away.
-        // IOService::open delivers this message with the interface's arbitration lock held, while tryOpen() holds
-        // opLock and then needs that same lock (isOpen/open). Taking opLock here would deadlock, so close directly:
-        // the arbitration lock (recursive on this thread) already serialises this close against our own open.
-        if (provider->isOpen(this))
-            provider->close(this);
-        freePolls = 0;  // a plain store; tryOpen() only uses it as a hint
-        diagInc(diag.btIfYielded);
-        btIfLog(interface, "yielded on close request");
+        // IOService::open delivers this message with the interface's gate and arbitration lock held; both are recursive.
+        __atomic_store_n(&freePolls, 0U, __ATOMIC_SEQ_CST);
+        if (closeIfHeld()) {
+            diagInc(diag.btIfYielded);
+            btIfLog(interface, "yielded on close request");
+        }
+        schedule(kConfirmSeconds);
         return kIOReturnSuccess;
     }
     return IOService::message(type, provider, argument);
+}
+
+// Cancels a pending check and waits for a running one. thread_call_cancel_wait only waits if it had nothing to cancel, and a
+// check can be running and armed again at the same time, so repeat until there was nothing to cancel. The caller makes sure
+// that no new check is armed.
+static void cancelChecks(thread_call_t call)
+{
+    if (call)
+        while (thread_call_cancel_wait(call)) {}
 }
 
 // Stops the holder for good. Order matters: first no new checks, then no running check, then close, and only then
@@ -834,9 +906,9 @@ void IntelBTIdleBTInterface::shutDown()
         terminating = true;
         IOLockUnlock(lock);
     }
-    if (retryCall)
-        thread_call_cancel_wait(retryCall);
-    closeInterface();
+    cancelChecks(retryCall);
+    if (interface)
+        closeIfHeld();
     btIfUnregister(this);
 }
 
@@ -849,13 +921,6 @@ bool IntelBTIdleBTInterface::willTerminate(IOService *provider, IOOptionBits opt
 void IntelBTIdleBTInterface::stop(IOService *provider)
 {
     shutDown();
-    if (opLock) {
-        IOLockLock(opLock);
-        interface = nullptr;
-        IOLockUnlock(opLock);
-    } else {
-        interface = nullptr;
-    }
     IOService::stop(provider);
 }
 
@@ -863,7 +928,7 @@ void IntelBTIdleBTInterface::free()
 {
     // Only reached once nothing holds a reference any more, so no route can be using these.
     if (retryCall) {
-        thread_call_cancel_wait(retryCall);
+        cancelChecks(retryCall);
         thread_call_free(retryCall);
         retryCall = nullptr;
     }
@@ -871,9 +936,6 @@ void IntelBTIdleBTInterface::free()
         IOLockFree(lock);
         lock = nullptr;
     }
-    if (opLock) {
-        IOLockFree(opLock);
-        opLock = nullptr;
-    }
+    OSSafeReleaseNULL(interface);
     IOService::free();
 }
